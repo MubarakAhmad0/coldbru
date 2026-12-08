@@ -59,7 +59,9 @@ const findGitRootPath = (collectionPath) => {
   const gitPath = path.join(collectionPath, '.git');
   try {
     if (fs.existsSync(gitPath)) {
-      return gitPath?.split('.git')?.[0];
+      // The folder holding .git is the root. Don't split the path string on '.git':
+      // that breaks for paths like /Users/me/me.github.io/collection
+      return collectionPath;
     } else {
       const parentDir = path.dirname(collectionPath);
       if (parentDir === collectionPath) {
@@ -186,8 +188,14 @@ const discardChanges = async (gitRootPath, filePaths) => {
 
         filePaths.forEach((filePath) => {
           // Normalize paths for comparison
-          const relativePath = filePath.startsWith(gitRootPath)
+          const relativePath = path.isAbsolute(filePath)
             ? path.relative(gitRootPath, filePath) : filePath;
+
+          // Never touch anything outside the repository
+          if (!relativePath || /^\.\.([\\/]|$)/.test(relativePath) || path.isAbsolute(relativePath)) {
+            console.warn(`Skipping path outside the repository: ${filePath}`);
+            return;
+          }
 
           // Normalize path separators for cross-platform compatibility
           const normalizedPath = relativePath.replace(/\\/g, '/');
@@ -197,19 +205,15 @@ const discardChanges = async (gitRootPath, filePaths) => {
           // ? means untracked
           if (fileStatus && fileStatus.working_dir === '?') {
             // Untracked file - needs to be deleted from filesystem
-            untrackedFiles.push(filePath);
+            untrackedFiles.push(path.join(gitRootPath, relativePath));
           } else if (fileStatus) {
             // Tracked file - can be discarded with git checkout
-            trackedFiles.push(filePath);
+            trackedFiles.push(path.join(gitRootPath, relativePath));
           } else {
-            // File not in status - might be already deleted, renamed, or doesn't exist
-            console.warn(`File not found in git status: ${relativePath}. File may have been already deleted or moved.`);
-
-            // Check if it's an absolute path that needs to be treated as untracked
-            if (filePath.startsWith(gitRootPath) && fs.existsSync(filePath)) {
-              console.log(`Treating unknown file as untracked: ${relativePath}`);
-              untrackedFiles.push(filePath);
-            }
+            // Not in git status: it has no changes to discard (or is ignored).
+            // Leave it alone - deleting it here could destroy a clean, tracked file
+            // when the change list in the UI is stale.
+            console.warn(`File not found in git status, nothing to revert: ${relativePath}`);
           }
         });
 
@@ -218,7 +222,8 @@ const discardChanges = async (gitRootPath, filePaths) => {
           // Handle tracked files with git checkout
           if (trackedFiles.length > 0) {
             await new Promise((checkoutResolve, checkoutReject) => {
-              git.checkout(trackedFiles, (err, res) => {
+              // '--' so file names are never read as branch names or options
+              git.checkout(['--', ...trackedFiles], (err, res) => {
                 if (err) {
                   console.error('Error discarding tracked files:', err);
                   checkoutReject(err);
@@ -328,18 +333,22 @@ const getUnstagedFileDiff = async (gitRootPath, filePath) => {
             return;
           }
 
-          const prefixedLines = content
-            .split('\n')
-            .map((line) => `+${line}`);
+          // A trailing newline ends the last line; it doesn't start a new one
+          const contentLines = content.split('\n');
+          if (contentLines.length > 1 && contentLines[contentLines.length - 1] === '') {
+            contentLines.pop();
+          }
+          const prefixedLines = contentLines.map((line) => `+${line}`);
           const lineCount = prefixedLines.length;
           const lines = prefixedLines.join('\n');
+          const displayPath = path.relative(gitRootPath, filePath).replace(/\\/g, '/');
 
           let diff
             = [
-              `diff --git a/${filePath} b/${filePath}`,
+              `diff --git a/${displayPath} b/${displayPath}`,
               `new file mode 100644`,
-              `--- a/${filePath}`,
-              `+++ b/${filePath}`,
+              `--- a/${displayPath}`,
+              `+++ b/${displayPath}`,
               `@@ -0,0 +1,${lineCount} @@`,
               `${lines}`
             ].join('\n') + '\n';
@@ -889,26 +898,13 @@ const getAheadCount = async (gitRootPath) => {
       // Check if we have tracking branch information
       const trackingBranch = status.tracking;
       if (!trackingBranch) {
-        // No tracking branch set - get all local commits as "ahead"
-        git.log(['HEAD'], (err, allLog) => {
-          if (err) {
-            resolve({
-              ahead: 0,
-              commits: []
-            });
-            return;
-          }
-
-          const commits = allLog.all.map((commit) => ({
-            hash: commit.hash,
-            message: commit.message,
-            author: commit.author_name,
-            time: new Date(commit.date).toLocaleString()
-          }));
-
+        // No tracking branch set - count local commits that aren't on any remote yet.
+        // This runs on every status poll, so only count them: loading the full log here
+        // sent the whole history to the UI every few seconds on large repositories.
+        git.raw(['rev-list', '--count', 'HEAD', '--not', '--remotes'], (err, count) => {
           resolve({
-            ahead: commits.length,
-            commits
+            ahead: err ? 0 : parseInt(count, 10) || 0,
+            commits: []
           });
         });
         return;
